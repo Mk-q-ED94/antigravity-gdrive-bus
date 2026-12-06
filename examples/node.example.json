@@ -1,0 +1,6 @@
+{
+  "group_id": "mac-ui-shell",
+  "role": "coordinator",
+  "summary": "Mac 端界面与交互壳层项目组，负责路由协议对齐与客户端联调",
+  "auto_wake_readonly": true
+}

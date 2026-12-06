@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "gdrive-bus": {
+      "command": "python3",
+      "args": [
+        "/Users/你的用户名/.antigravity-bus/gdrive_bus_mcp.py"
+      ]
+    }
+  }
+}

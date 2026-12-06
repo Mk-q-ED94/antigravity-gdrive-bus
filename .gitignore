@@ -1,0 +1,24 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Antigravity GDrive Bus local OAuth credentials & runtime state (NEVER commit!)
+client_secret.json
+token.json
+bus_manifest.json
+local_nodes.json
+hook_state/
+*bundle*.zip
+.agents/peer_drops/

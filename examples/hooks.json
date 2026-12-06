@@ -1,0 +1,11 @@
+{
+  "gdrive-bus-inbox-hint": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.antigravity-bus/hook_check.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
