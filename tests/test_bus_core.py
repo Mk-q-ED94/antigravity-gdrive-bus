@@ -62,6 +62,7 @@ class BusCoreTestCase(unittest.TestCase):
         self.manifest = self.bus.bootstrap_cloud_bus(interactive_login=False)
 
     def tearDown(self) -> None:
+        self.bus.close()
         self.assertEqual(self.server.state.delete_violations, [], "Zero-delete invariant violated!")
         self.server.shutdown()
         self.server.server_close()
@@ -376,6 +377,75 @@ class BusCoreTestCase(unittest.TestCase):
         report2 = self.bus.doctor()
         self.assertTrue(report2["ok"])
         self.assertEqual(report2["warnings"], [])
+
+    def test_new_thread_send_skips_redundant_governance_read_and_syncs_dashboard(self) -> None:
+        self.bus.register_group("mac-ui", "UI", workspace_dir=str(self.ws_a))
+        self.bus.register_group("win-cuda", "CUDA", workspace_dir=str(self.ws_b))
+
+        sent = self.bus.send_message(
+            to_group="win-cuda",
+            intent="PROPOSE",
+            summary="新线程直接并发写双表",
+            topic="并发写表测试",
+            from_group="mac-ui",
+            workspace_dir=str(self.ws_a),
+        )
+        tid = sent["thread_id"]
+        self.assertEqual(sent["hop"], 1)
+
+        # 模拟人类在手机端总控表写入批示，然后第二跳应读取并继承该批示
+        self.bus.set_thread_status(tid, "OPEN", human_note="优先核对接口")
+        recv1 = self.bus.fetch_unread_messages(group_id="win-cuda", workspace_dir=str(self.ws_b))
+        self.assertEqual(len(recv1), 1)
+        self.assertEqual(recv1[0]["human_directive"], "优先核对接口")
+
+        reply = self.bus.send_message(
+            to_group="mac-ui",
+            intent="RESOLVE",
+            summary="已核对并关闭",
+            thread_id=tid,
+            from_group="win-cuda",
+            workspace_dir=str(self.ws_b),
+        )
+        self.assertEqual(reply["hop"], 2)
+        self.assertEqual(reply["human_directive"], "优先核对接口")
+
+        hist = self.bus.get_thread_history(tid)
+        self.assertEqual(hist["governance"]["status"], "RESOLVED")
+        self.assertEqual(hist["count"], 2)
+
+    def test_parallel_list_groups_preserves_order_and_keepalive_pool_recovery(self) -> None:
+        import http.client
+        import urllib.parse
+
+        for gid in ("grp-d", "grp-b", "grp-a", "grp-c"):
+            ws = self.root / f"ws_{gid}"
+            ws.mkdir()
+            self.bus.register_group(gid, f"desc {gid}", workspace_dir=str(ws))
+
+        groups = self.bus.list_groups()
+        self.assertEqual([g["group_id"] for g in groups], ["grp-a", "grp-b", "grp-c", "grp-d"])
+
+        # 向连接池注入一个底层 socket 已失效的旧连接，验证自动丢弃并重连成功
+        parsed = urllib.parse.urlparse(self.server.base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        stale_conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        stale_conn.connect()
+        assert stale_conn.sock is not None
+        stale_conn.sock.close()
+        key = ("http", host, port, None)
+        self.bus.api._http_pool._put_conn(key, stale_conn)
+
+        tok = self.bus.api.get_access_token()
+        status, _, raw = self.bus.api._http_pool.request(
+            "GET",
+            f"{self.server.base_url}/drive/v3/changes/startPageToken",
+            headers={"Authorization": f"Bearer {tok}"},
+            timeout=5.0,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("startPageToken", json.loads(raw.decode("utf-8")))
 
 
 if __name__ == "__main__":

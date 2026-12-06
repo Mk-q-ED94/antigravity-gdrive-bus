@@ -11,8 +11,13 @@ Antigravity 跨设备多项目组纯云端通信核心引擎 (100% Python 标准
 from __future__ import annotations
 
 import base64
+from collections import deque
+import concurrent.futures
+import copy
 import datetime as dt
+import gzip
 import hashlib
+import http.client
 import http.server
 import json
 import mimetypes
@@ -20,9 +25,11 @@ import os
 import platform
 import re
 import secrets
+import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -169,6 +176,214 @@ def sanitize_filename(filename: str, fallback: str = "artifact") -> str:
     return cleaned
 
 
+_UNSUPPORTED_PROXY_SENTINEL = object()
+
+
+class _KeepAliveHttpPool:
+    """基于 Python 标准库 http.client 的线程安全 HTTP/1.1 Keep-Alive 连接池（支持 HTTP/CONNECT 代理与 gzip 解压）。"""
+
+    def __init__(self, max_per_origin: int = 8, idle_ttl_sec: float = 45.0) -> None:
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int, Optional[str]], deque] = {}
+        self._max_per_origin = max_per_origin
+        self._idle_ttl_sec = idle_ttl_sec
+        self._ssl_ctx = ssl.create_default_context()
+
+    def close(self) -> None:
+        with self._lock:
+            all_conns: List[http.client.HTTPConnection] = []
+            for dq in self._pools.values():
+                while dq:
+                    conn, _ = dq.popleft()
+                    all_conns.append(conn)
+            self._pools.clear()
+        for conn in all_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _resolve_proxy(scheme: str, host: str) -> Optional[str]:
+        host_low = (host or "").lower()
+        if host_low in ("127.0.0.1", "localhost", "::1"):
+            return None
+        try:
+            if urllib.request.proxy_bypass_environment(host):
+                return None
+        except Exception:
+            pass
+        try:
+            if urllib.request.proxy_bypass(host):
+                return None
+        except Exception:
+            pass
+        proxies = urllib.request.getproxies()
+        return proxies.get(scheme) or proxies.get("all")
+
+    @staticmethod
+    def _parse_proxy(proxy_url: str) -> Optional[Tuple[str, int, Dict[str, str]]]:
+        raw = proxy_url.strip()
+        if "://" not in raw:
+            raw = f"http://{raw}"
+        pu = urllib.parse.urlparse(raw)
+        if pu.scheme.lower() not in ("http", "https") or not pu.hostname:
+            return None
+        p_port = pu.port or (443 if pu.scheme.lower() == "https" else 80)
+        p_headers: Dict[str, str] = {}
+        if pu.username is not None:
+            user = urllib.parse.unquote(pu.username)
+            pwd = urllib.parse.unquote(pu.password or "")
+            creds = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+            p_headers["Proxy-Authorization"] = f"Basic {creds}"
+        return pu.hostname, p_port, p_headers
+
+    def _open_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy_url: Optional[str],
+        timeout: float,
+    ) -> Optional[http.client.HTTPConnection]:
+        if proxy_url:
+            parsed_proxy = self._parse_proxy(proxy_url)
+            if parsed_proxy is None:
+                return None
+            p_host, p_port, p_headers = parsed_proxy
+            if scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    p_host, p_port, timeout=timeout, context=self._ssl_ctx
+                )
+                conn.set_tunnel(host, port, headers=p_headers or None)
+                return conn
+            return http.client.HTTPConnection(p_host, p_port, timeout=timeout)
+
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _pop_conn(
+        self,
+        key: Tuple[str, str, int, Optional[str]],
+        timeout: float,
+    ) -> Tuple[Optional[http.client.HTTPConnection], bool]:
+        now = time.monotonic()
+        expired: List[http.client.HTTPConnection] = []
+        chosen: Optional[http.client.HTTPConnection] = None
+        with self._lock:
+            dq = self._pools.get(key)
+            while dq:
+                conn, ts = dq.pop()
+                if now - ts > self._idle_ttl_sec or conn.sock is None:
+                    expired.append(conn)
+                    continue
+                chosen = conn
+                break
+        for old in expired:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            chosen.timeout = timeout
+            try:
+                if chosen.sock is not None:
+                    chosen.sock.settimeout(timeout)
+            except OSError:
+                try:
+                    chosen.close()
+                except Exception:
+                    pass
+                return None, False
+            return chosen, True
+        return None, False
+
+    def _put_conn(self, key: Tuple[str, str, int, Optional[str]], conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        evicted: Optional[http.client.HTTPConnection] = None
+        with self._lock:
+            dq = self._pools.setdefault(key, deque())
+            if len(dq) >= self._max_per_origin:
+                evicted, _ = dq.popleft()
+            dq.append((conn, time.monotonic()))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        body: Optional[bytes] = None,
+        timeout: float = 30.0,
+    ) -> Any:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host:
+            return _UNSUPPORTED_PROXY_SENTINEL
+        port = parsed.port or (443 if scheme == "https" else 80)
+        proxy_url = self._resolve_proxy(scheme, host)
+        if proxy_url and self._parse_proxy(proxy_url) is None:
+            return _UNSUPPORTED_PROXY_SENTINEL
+
+        key = (scheme, host, port, proxy_url)
+        if scheme == "http" and proxy_url:
+            req_target = url
+        else:
+            req_target = parsed.path or "/"
+            if parsed.query:
+                req_target = f"{req_target}?{parsed.query}"
+
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
+        req_headers.setdefault("Accept-Encoding", "gzip")
+        if scheme == "http" and proxy_url:
+            parsed_proxy = self._parse_proxy(proxy_url)
+            if parsed_proxy and parsed_proxy[2].get("Proxy-Authorization"):
+                req_headers.setdefault("Proxy-Authorization", parsed_proxy[2]["Proxy-Authorization"])
+
+        for _ in range(2):
+            conn, reused = self._pop_conn(key, timeout)
+            if conn is None:
+                conn = self._open_connection(scheme, host, port, proxy_url, timeout)
+                if conn is None:
+                    return _UNSUPPORTED_PROXY_SENTINEL
+                reused = False
+            try:
+                conn.request(method, req_target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                keep_alive = (not resp.will_close) and getattr(resp, "version", 10) == 11
+                if keep_alive:
+                    self._put_conn(key, conn)
+                else:
+                    conn.close()
+                if raw and "gzip" in resp_headers.get("content-encoding", "").lower():
+                    raw = gzip.decompress(raw)
+                return resp.status, resp_headers, raw
+            except (http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused:
+                    continue
+                raise
+
+        raise RuntimeError(f"HTTP 连接池请求失败: {method} {url}")
+
+
 class GoogleCloudRestClient:
     """基于 Python 标准库 urllib 的轻量 Google Drive v3 + Sheets v4 REST 客户端（内置 PKCE OAuth 与自动续期）。"""
 
@@ -193,6 +408,11 @@ class GoogleCloudRestClient:
         )
         self._token_data: Optional[Dict[str, Any]] = None
         self._token_mtime_ns: Optional[int] = None
+        self._token_lock = threading.Lock()
+        self._http_pool = _KeepAliveHttpPool()
+
+    def close(self) -> None:
+        self._http_pool.close()
 
     # -------------------- OAuth 2.0 Desktop Loopback (PKCE) & 自动刷新 --------------------
 
@@ -367,33 +587,34 @@ class GoogleCloudRestClient:
         return data
 
     def get_access_token(self, force_refresh: bool = False) -> str:
-        if not self.token_path.exists():
-            raise BusConfigError(f"未找到登录凭证 {self.token_path}，请先运行 python init_bus.py 完成初始化。")
+        with self._token_lock:
+            if not self.token_path.exists():
+                raise BusConfigError(f"未找到登录凭证 {self.token_path}，请先运行 python init_bus.py 完成初始化。")
 
-        disk_mtime_ns: Optional[int] = None
-        try:
-            disk_mtime_ns = self.token_path.stat().st_mtime_ns
-        except OSError:
-            disk_mtime_ns = None
+            disk_mtime_ns: Optional[int] = None
+            try:
+                disk_mtime_ns = self.token_path.stat().st_mtime_ns
+            except OSError:
+                disk_mtime_ns = None
 
-        if self._token_data is None or (disk_mtime_ns is not None and disk_mtime_ns != self._token_mtime_ns):
-            self._token_data = cast(Dict[str, Any], json.loads(self.token_path.read_text(encoding="utf-8")))
-            self._token_mtime_ns = disk_mtime_ns
+            if self._token_data is None or (disk_mtime_ns is not None and disk_mtime_ns != self._token_mtime_ns):
+                self._token_data = cast(Dict[str, Any], json.loads(self.token_path.read_text(encoding="utf-8")))
+                self._token_mtime_ns = disk_mtime_ns
 
-        now = time.time()
-        needs_refresh = force_refresh or now >= float(self._token_data.get("expiry_epoch", 0)) - 60
-        if needs_refresh:
-            prev_token = self._token_data.get("access_token")
-            if self.token_path.exists():
-                disk_data = cast(Dict[str, Any], json.loads(self.token_path.read_text(encoding="utf-8")))
-                disk_fresh = now < float(disk_data.get("expiry_epoch", 0)) - 60
-                if disk_fresh and (not force_refresh or disk_data.get("access_token") != prev_token):
+            now = time.time()
+            needs_refresh = force_refresh or now >= float(self._token_data.get("expiry_epoch", 0)) - 60
+            if needs_refresh:
+                prev_token = self._token_data.get("access_token")
+                if self.token_path.exists():
+                    disk_data = cast(Dict[str, Any], json.loads(self.token_path.read_text(encoding="utf-8")))
+                    disk_fresh = now < float(disk_data.get("expiry_epoch", 0)) - 60
+                    if disk_fresh and (not force_refresh or disk_data.get("access_token") != prev_token):
+                        self._token_data = disk_data
+                        self._token_mtime_ns = disk_mtime_ns
+                        return str(self._token_data["access_token"])
                     self._token_data = disk_data
-                    self._token_mtime_ns = disk_mtime_ns
-                    return str(self._token_data["access_token"])
-                self._token_data = disk_data
-            self._token_data = self._refresh_access_token(self._token_data)
-        return str(self._token_data["access_token"])
+                self._token_data = self._refresh_access_token(self._token_data)
+            return str(self._token_data["access_token"])
 
     # -------------------- 通用带重试与自动续期的 HTTP 请求封装 --------------------
 
@@ -407,6 +628,28 @@ class GoogleCloudRestClient:
                     return sec
         return float(0.6 * (2 ** attempt))
 
+    def _request_raw_urllib(
+        self,
+        method: str,
+        url: str,
+        token: str,
+        body: Optional[bytes] = None,
+        content_type: Optional[str] = None,
+        timeout: float = 30.0,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        req = urllib.request.Request(url, data=body, method=method)
+        req.add_header("Authorization", f"Bearer {token}")
+        if content_type:
+            req.add_header("Content-Type", content_type)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, bytes(resp.read())
+        except urllib.error.HTTPError as err:
+            err_body = err.read()
+            hdrs = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+            return err.code, hdrs, err_body
+
     def _request_raw(
         self,
         method: str,
@@ -418,29 +661,39 @@ class GoogleCloudRestClient:
         refreshed_once = False
         for attempt in range(4):
             token = self.get_access_token(force_refresh=False)
-            req = urllib.request.Request(url, data=body, method=method)
-            req.add_header("Authorization", f"Bearer {token}")
+            headers: Dict[str, str] = {"Authorization": f"Bearer {token}"}
             if content_type:
-                req.add_header("Content-Type", content_type)
+                headers["Content-Type"] = content_type
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    return bytes(resp.read())
-            except urllib.error.HTTPError as err:
-                err_body = err.read().decode("utf-8", errors="replace")
-                if err.code == 401 and not refreshed_once:
-                    refreshed_once = True
-                    self.get_access_token(force_refresh=True)
-                    continue
-                if err.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    retry_after = err.headers.get("Retry-After") if err.headers else None
-                    time.sleep(self._retry_delay(attempt, retry_after))
-                    continue
-                raise RuntimeError(f"Google API HTTP {err.code} ({method} {url}): {err_body[:400]}") from err
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                pooled = self._http_pool.request(method, url, headers=headers, body=body, timeout=timeout)
+                if pooled is _UNSUPPORTED_PROXY_SENTINEL:
+                    status, resp_headers, raw = self._request_raw_urllib(
+                        method, url, token, body=body, content_type=content_type, timeout=timeout
+                    )
+                else:
+                    status, resp_headers, raw = pooled
+                    if status in (301, 302, 303, 307, 308) and "location" in resp_headers:
+                        status, resp_headers, raw = self._request_raw_urllib(
+                            method, url, token, body=body, content_type=content_type, timeout=timeout
+                        )
+            except (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError, OSError) as err:
                 if attempt < 3:
                     time.sleep(self._retry_delay(attempt))
                     continue
                 raise RuntimeError(f"Google API 网络异常 ({method} {url}): {err}") from err
+
+            if 200 <= status < 300:
+                return raw
+            err_body = raw.decode("utf-8", errors="replace")
+            if status == 401 and not refreshed_once:
+                refreshed_once = True
+                self.get_access_token(force_refresh=True)
+                continue
+            if status in (429, 500, 502, 503, 504) and attempt < 3:
+                retry_after = resp_headers.get("retry-after")
+                time.sleep(self._retry_delay(attempt, retry_after))
+                continue
+            raise RuntimeError(f"Google API HTTP {status} ({method} {url}): {err_body[:400]}")
         raise RuntimeError(f"Google API 重试耗尽: {method} {url}")
 
     def _request_json(
@@ -699,19 +952,39 @@ class CloudAgentBus:
         self.manifest_path = self.bus_home / "bus_manifest.json"
         self.local_nodes_path = self.bus_home / "local_nodes.json"
         self.api = rest_client or GoogleCloudRestClient(self.bus_home)
+        self._manifest_lock = threading.RLock()
+        self._manifest_cache: Optional[Dict[str, Any]] = None
+        self._manifest_mtime_ns: Optional[int] = None
+
+    def close(self) -> None:
+        self.api.close()
 
     def load_manifest(self) -> Dict[str, Any]:
-        if not self.manifest_path.exists():
-            raise BusConfigError(
-                f"未找到云端邮局清单 {self.manifest_path}。请先运行 init_bus.py 初始化，或导入配对包。"
-            )
-        return cast(Dict[str, Any], json.loads(self.manifest_path.read_text(encoding="utf-8")))
+        with self._manifest_lock:
+            if not self.manifest_path.exists():
+                raise BusConfigError(
+                    f"未找到云端邮局清单 {self.manifest_path}。请先运行 init_bus.py 初始化，或导入配对包。"
+                )
+            try:
+                mtime_ns = self.manifest_path.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = None
+            if self._manifest_cache is None or mtime_ns is None or mtime_ns != self._manifest_mtime_ns:
+                self._manifest_cache = cast(Dict[str, Any], json.loads(self.manifest_path.read_text(encoding="utf-8")))
+                self._manifest_mtime_ns = mtime_ns
+            return copy.deepcopy(self._manifest_cache)
 
     def save_manifest(self, data: Dict[str, Any]) -> None:
-        _atomic_write_text(
-            self.manifest_path,
-            json.dumps(data, ensure_ascii=False, indent=2),
-        )
+        with self._manifest_lock:
+            _atomic_write_text(
+                self.manifest_path,
+                json.dumps(data, ensure_ascii=False, indent=2),
+            )
+            self._manifest_cache = copy.deepcopy(data)
+            try:
+                self._manifest_mtime_ns = self.manifest_path.stat().st_mtime_ns
+            except OSError:
+                self._manifest_mtime_ns = None
 
     def load_local_nodes(self) -> Dict[str, Dict[str, str]]:
         if not self.local_nodes_path.exists():
@@ -828,17 +1101,18 @@ class CloudAgentBus:
 
     def _ensure_group_inbox_ids(self, group_id: str) -> Dict[str, str]:
         safe_gid = sanitize_group_id(group_id)
-        manifest = self.load_manifest()
-        cache = manifest.setdefault("group_cache", {})
-        if safe_gid in cache and cache[safe_gid].get("new_id") and cache[safe_gid].get("done_id"):
-            return cast(Dict[str, str], cache[safe_gid])
+        with self._manifest_lock:
+            manifest = self.load_manifest()
+            cache = manifest.setdefault("group_cache", {})
+            if safe_gid in cache and cache[safe_gid].get("new_id") and cache[safe_gid].get("done_id"):
+                return cast(Dict[str, str], cache[safe_gid])
 
-        grp_folder = self._ensure_folder(safe_gid, manifest["inboxes_folder_id"])
-        new_id = self._ensure_folder("new", grp_folder)
-        done_id = self._ensure_folder("done", grp_folder)
-        cache[safe_gid] = {"folder_id": grp_folder, "new_id": new_id, "done_id": done_id}
-        self.save_manifest(manifest)
-        return cast(Dict[str, str], cache[safe_gid])
+            grp_folder = self._ensure_folder(safe_gid, manifest["inboxes_folder_id"])
+            new_id = self._ensure_folder("new", grp_folder)
+            done_id = self._ensure_folder("done", grp_folder)
+            cache[safe_gid] = {"folder_id": grp_folder, "new_id": new_id, "done_id": done_id}
+            self.save_manifest(manifest)
+            return cast(Dict[str, str], cache[safe_gid])
 
     def _upload_json(
         self,
@@ -873,26 +1147,30 @@ class CloudAgentBus:
                 break
             curr = curr.parent
 
+        safe_explicit = sanitize_group_id(explicit_group_id) if explicit_group_id else None
+
         if node_file and node_file.exists():
             card = json.loads(node_file.read_text(encoding="utf-8"))
-            raw_gid = explicit_group_id or card.get("group_id")
-            if raw_gid:
-                return sanitize_group_id(str(raw_gid)), cwd, card
+            card_gid = card.get("group_id")
+            if safe_explicit is None:
+                if card_gid:
+                    return sanitize_group_id(str(card_gid)), cwd, card
+            elif workspace_dir or (card_gid and sanitize_group_id(str(card_gid)) == safe_explicit):
+                return safe_explicit, cwd, card
 
-        if explicit_group_id:
-            safe_gid = sanitize_group_id(explicit_group_id)
+        if safe_explicit:
             if not workspace_dir:
                 local_nodes = self.load_local_nodes()
-                node_entry = local_nodes.get(safe_gid)
+                node_entry = local_nodes.get(safe_explicit)
                 if node_entry and node_entry.get("workspace_dir"):
                     reg_ws = Path(node_entry["workspace_dir"]).expanduser().resolve()
                     if reg_ws.exists():
                         reg_card_path = reg_ws / ".agents" / "node.json"
                         if reg_card_path.exists():
                             reg_card = json.loads(reg_card_path.read_text(encoding="utf-8"))
-                            return safe_gid, reg_ws, reg_card
-                        return safe_gid, reg_ws, {"group_id": safe_gid}
-            return safe_gid, cwd, {"group_id": safe_gid}
+                            return safe_explicit, reg_ws, reg_card
+                        return safe_explicit, reg_ws, {"group_id": safe_explicit}
+            return safe_explicit, cwd, {"group_id": safe_explicit}
 
         raise BusConfigError(
             f"当前工作区 ({cwd}) 未找到 .agents/node.json，且未传入 group_id。"
@@ -965,8 +1243,11 @@ class CloudAgentBus:
         manifest = self.load_manifest()
         q = f"'{_escape_drive_q(manifest['registry_folder_id'])}' in parents and trashed = false"
         files = self.api.list_files(q, page_size=100, fields="files(id,name)")
-        groups: List[Dict[str, Any]] = []
-        for f in sorted(files, key=lambda x: x["name"]):
+        sorted_files = sorted(files, key=lambda x: x["name"])
+        if not sorted_files:
+            return []
+
+        def _load_one(f: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 card = self._download_json(f["id"])
                 new_id = card.get("inbox_new_id")
@@ -982,10 +1263,14 @@ class CloudAgentBus:
                     else 0
                 )
                 card["unread_count"] = unread
-                groups.append(card)
+                return card
             except Exception as exc:
-                groups.append({"name": f["name"], "error": str(exc)})
-        return groups
+                return {"name": f["name"], "error": str(exc)}
+
+        if len(sorted_files) == 1:
+            return [_load_one(sorted_files[0])]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(sorted_files))) as pool:
+            return list(pool.map(_load_one, sorted_files))
 
     def capture_git_anchor(self, ws_path: Path) -> Optional[Dict[str, str]]:
         sha = self._run_git(ws_path, ["rev-parse", "HEAD"])
@@ -1175,21 +1460,17 @@ class CloudAgentBus:
         if envelope.get("git_anchor") and envelope["git_anchor"].get("commit_sha"):
             git_short = f"{envelope['git_anchor'].get('branch', '')}@{envelope['git_anchor']['commit_sha'][:8]}"
 
-        self.api.append_values(
-            sheet_id,
-            "Messages!A:I",
-            [[
-                envelope["created_at"],
-                envelope["thread_id"],
-                envelope["msg_id"],
-                envelope["hop"],
-                envelope["from_group"],
-                envelope["to_group"],
-                envelope["intent"],
-                git_short,
-                envelope["summary"][:300],
-            ]],
-        )
+        msg_row = [[
+            envelope["created_at"],
+            envelope["thread_id"],
+            envelope["msg_id"],
+            envelope["hop"],
+            envelope["from_group"],
+            envelope["to_group"],
+            envelope["intent"],
+            git_short,
+            envelope["summary"][:300],
+        ]]
 
         row_idx = existing_gov.get("row_index")
         core_row = [
@@ -1202,12 +1483,20 @@ class CloudAgentBus:
             envelope["summary"][:200],
             envelope["created_at"],
         ]
-        if row_idx:
-            # 仅更新 A:H，严禁覆盖群主在手机端填写的 I 列批示
-            self.api.update_values(sheet_id, f"Threads!A{row_idx}:H{row_idx}", [core_row])
-        else:
-            full_row = core_row + [existing_gov.get("human_note", "")]
-            self.api.append_values(sheet_id, "Threads!A:I", [full_row])
+
+        def _write_thread_row() -> None:
+            if row_idx:
+                # 仅更新 A:H，严禁覆盖群主在手机端填写的 I 列批示
+                self.api.update_values(sheet_id, f"Threads!A{row_idx}:H{row_idx}", [core_row])
+            else:
+                full_row = core_row + [existing_gov.get("human_note", "")]
+                self.api.append_values(sheet_id, "Threads!A:I", [full_row])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_msg = pool.submit(self.api.append_values, sheet_id, "Messages!A:I", msg_row)
+            f_thr = pool.submit(_write_thread_row)
+            f_msg.result()
+            f_thr.result()
 
     def upload_attachments(self, thread_id: str, ws_path: Path, attach_paths: List[str]) -> List[Dict[str, Any]]:
         if not attach_paths:
@@ -1215,7 +1504,8 @@ class CloudAgentBus:
         tid = sanitize_thread_id(thread_id)
         manifest = self.load_manifest()
         thread_art_folder = self._ensure_folder(tid, manifest["artifacts_folder_id"])
-        uploaded: List[Dict[str, Any]] = []
+
+        prepared: List[Tuple[str, bytes, str, str]] = []
         for rel_or_abs in attach_paths:
             p = Path(rel_or_abs)
             if not p.is_absolute():
@@ -1225,15 +1515,23 @@ class CloudAgentBus:
             raw = p.read_bytes()
             sha256_hex = hashlib.sha256(raw).hexdigest()
             mime_type = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-            created = self.api.upload_file(p.name, thread_art_folder, raw, mime_type=mime_type)
-            uploaded.append({
+            prepared.append((p.name, raw, sha256_hex, mime_type))
+
+        def _upload_one(item: Tuple[str, bytes, str, str]) -> Dict[str, Any]:
+            fname, raw, sha256_hex, mime_type = item
+            created = self.api.upload_file(fname, thread_art_folder, raw, mime_type=mime_type)
+            return {
                 "file_id": created["id"],
-                "name": created.get("name", p.name),
+                "name": created.get("name", fname),
                 "size": int(created.get("size", len(raw))),
                 "sha256": sha256_hex,
                 "web_link": created.get("webViewLink", ""),
-            })
-        return uploaded
+            }
+
+        if len(prepared) == 1:
+            return [_upload_one(prepared[0])]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(prepared))) as pool:
+            return list(pool.map(_upload_one, prepared))
 
     def download_attachment(
         self,
@@ -1296,8 +1594,12 @@ class CloudAgentBus:
         if sender_id == target_id:
             raise BusProtocolError(f"发送方与接收方不能同为 '{sender_id}'。")
 
-        tid = sanitize_thread_id(thread_id) if thread_id else f"th_{compact_ts()}_{secrets.token_hex(3)}"
-        gov = self.get_thread_governance(tid)
+        if thread_id:
+            tid = sanitize_thread_id(thread_id)
+            gov = self.get_thread_governance(tid)
+        else:
+            tid = f"th_{compact_ts()}_{secrets.token_hex(3)}"
+            gov = {"exists": False, "status": "OPEN", "hop": 0, "human_note": "", "row_index": None}
 
         if gov["status"] == "HOLD":
             raise BusProtocolError(
@@ -1375,7 +1677,6 @@ class CloudAgentBus:
     ) -> Dict[str, Any]:
         envelope = preloaded_envelope if preloaded_envelope is not None else self._download_json(file_id)
         envelope["drive_file_id"] = file_id
-        self.api.move_file(file_id, add_parent_id=done_id, remove_parent_id=new_id)
 
         warnings: List[str] = []
         raw_tid = str(envelope.get("thread_id", ""))
@@ -1385,27 +1686,64 @@ class CloudAgentBus:
         except Exception as exc:
             warnings.append(f"thread_id 非法，跳过总控表治理查询与自动落盘: {exc}")
 
+        small_atts: List[Dict[str, Any]] = []
         if safe_tid:
-            try:
-                gov = self.get_thread_governance(safe_tid)
-                if gov.get("human_note"):
-                    envelope["human_directive"] = gov["human_note"]
-                if gov.get("status") == "HOLD":
-                    envelope["governance_alert"] = "⚠️ 群主已在总控表将此话题设为 HOLD，请仅阅读勿自动修改代码或回复！"
-                elif envelope.get("intent") == "RESOLVE" or envelope.get("reply_prohibited"):
-                    envelope["governance_alert"] = (
-                        "✅ 对端已发出 RESOLVE 完结通知，此话题正式关闭，严禁调用 bus_send 回复客套话！"
-                    )
-            except Exception as exc:
-                warnings.append(f"读取总控台治理状态失败: {exc}")
-                if envelope.get("intent") == "RESOLVE" or envelope.get("reply_prohibited"):
-                    envelope["governance_alert"] = (
-                        "✅ 对端已发出 RESOLVE 完结通知，此话题正式关闭，严禁调用 bus_send 回复客套话！"
-                    )
-        elif envelope.get("intent") == "RESOLVE" or envelope.get("reply_prohibited"):
-            envelope["governance_alert"] = (
-                "✅ 对端已发出 RESOLVE 完结通知，此话题正式关闭，严禁调用 bus_send 回复客套话！"
-            )
+            for att in envelope.get("attachments", []):
+                try:
+                    if int(att.get("size", 0)) <= 512 * 1024:
+                        small_atts.append(att)
+                except Exception as exc:
+                    warnings.append(f"自动下载小附件 {att.get('name', att.get('file_id', ''))} 失败: {exc}")
+
+        max_w = 1 + (1 if safe_tid else 0) + len(small_atts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max_w)) as pool:
+            move_fut = pool.submit(self.api.move_file, file_id, add_parent_id=done_id, remove_parent_id=new_id)
+            gov_fut = pool.submit(self.get_thread_governance, safe_tid) if safe_tid else None
+            att_futs: List[Tuple[Dict[str, Any], concurrent.futures.Future[Path]]] = []
+            if safe_tid and small_atts:
+                drop_dir = ws_path / ".agents" / "peer_drops" / safe_tid
+                for att in small_atts:
+                    att_futs.append((
+                        att,
+                        pool.submit(
+                            self.download_attachment,
+                            att["file_id"],
+                            drop_dir,
+                            att.get("name"),
+                            expected_sha256=att.get("sha256"),
+                        ),
+                    ))
+
+            move_fut.result()
+
+            if gov_fut is not None:
+                try:
+                    gov = gov_fut.result()
+                    if gov.get("human_note"):
+                        envelope["human_directive"] = gov["human_note"]
+                    if gov.get("status") == "HOLD":
+                        envelope["governance_alert"] = "⚠️ 群主已在总控表将此话题设为 HOLD，请仅阅读勿自动修改代码或回复！"
+                    elif envelope.get("intent") == "RESOLVE" or envelope.get("reply_prohibited"):
+                        envelope["governance_alert"] = (
+                            "✅ 对端已发出 RESOLVE 完结通知，此话题正式关闭，严禁调用 bus_send 回复客套话！"
+                        )
+                except Exception as exc:
+                    warnings.append(f"读取总控台治理状态失败: {exc}")
+                    if envelope.get("intent") == "RESOLVE" or envelope.get("reply_prohibited"):
+                        envelope["governance_alert"] = (
+                            "✅ 对端已发出 RESOLVE 完结通知，此话题正式关闭，严禁调用 bus_send 回复客套话！"
+                        )
+            elif envelope.get("intent") == "RESOLVE" or envelope.get("reply_prohibited"):
+                envelope["governance_alert"] = (
+                    "✅ 对端已发出 RESOLVE 完结通知，此话题正式关闭，严禁调用 bus_send 回复客套话！"
+                )
+
+            downloaded_paths: List[str] = []
+            for att, fut in att_futs:
+                try:
+                    downloaded_paths.append(str(fut.result()))
+                except Exception as exc:
+                    warnings.append(f"自动下载小附件 {att.get('name', att.get('file_id', ''))} 失败: {exc}")
 
         try:
             git_note = self.verify_git_anchor(ws_path, envelope.get("git_anchor"))
@@ -1414,21 +1752,6 @@ class CloudAgentBus:
         except Exception as exc:
             warnings.append(f"Git 锚点校验失败: {exc}")
 
-        downloaded_paths: List[str] = []
-        if safe_tid:
-            for att in envelope.get("attachments", []):
-                try:
-                    if int(att.get("size", 0)) <= 512 * 1024:
-                        drop_dir = ws_path / ".agents" / "peer_drops" / safe_tid
-                        saved = self.download_attachment(
-                            att["file_id"],
-                            drop_dir,
-                            att.get("name"),
-                            expected_sha256=att.get("sha256"),
-                        )
-                        downloaded_paths.append(str(saved))
-                except Exception as exc:
-                    warnings.append(f"自动下载小附件 {att.get('name', att.get('file_id', ''))} 失败: {exc}")
         if downloaded_paths:
             envelope["auto_downloaded_files"] = downloaded_paths
         if warnings:
@@ -1477,7 +1800,7 @@ class CloudAgentBus:
         workspace_dir: Optional[str] = None,
         only_thread_id: Optional[str] = None,
         timeout_sec: float = 240.0,
-        poll_interval_sec: float = 2.0,
+        poll_interval_sec: float = 1.0,
     ) -> List[Dict[str, Any]]:
         my_id, ws_path, _ = self.resolve_workspace_node(workspace_dir, explicit_group_id=group_id)
         inbox = self._ensure_group_inbox_ids(my_id)
@@ -1603,22 +1926,29 @@ class CloudAgentBus:
             _add("manifest", False, f"未找到 {self.manifest_path}")
 
         if manifest and token_ok:
-            for key in ("root_folder_id", "registry_folder_id", "inboxes_folder_id", "artifacts_folder_id"):
-                fid = manifest.get(key)
-                if fid:
+            folder_keys = ("root_folder_id", "registry_folder_id", "inboxes_folder_id", "artifacts_folder_id")
+            sheet_id = manifest.get("dashboard_sheet_id")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                folder_futs: List[Tuple[str, str, concurrent.futures.Future[Dict[str, Any]]]] = []
+                for key in folder_keys:
+                    fid = manifest.get(key)
+                    if fid:
+                        folder_futs.append((key, fid, pool.submit(self.api.get_file_meta, fid, fields="id,name,trashed")))
+                sheet_fut = pool.submit(self.api.get_values, sheet_id, "Threads!A1:I1") if sheet_id else None
+
+                for key, fid, fut in folder_futs:
                     try:
-                        meta = self.api.get_file_meta(fid, fields="id,name,trashed")
+                        meta = fut.result()
                         is_ok = bool(meta.get("id")) and not meta.get("trashed")
                         _add(f"cloud_{key}", is_ok, f"{meta.get('name', fid)} 可达")
                     except Exception as exc:
                         _add(f"cloud_{key}", False, f"云端访问失败: {exc}")
-            sheet_id = manifest.get("dashboard_sheet_id")
-            if sheet_id:
-                try:
-                    header = self.api.get_values(sheet_id, "Threads!A1:I1")
-                    _add("cloud_dashboard_sheet", bool(header), "总控台 Threads 表可达")
-                except Exception as exc:
-                    _add("cloud_dashboard_sheet", False, f"总控台读取失败: {exc}")
+                if sheet_fut is not None:
+                    try:
+                        header = sheet_fut.result()
+                        _add("cloud_dashboard_sheet", bool(header), "总控台 Threads 表可达")
+                    except Exception as exc:
+                        _add("cloud_dashboard_sheet", False, f"总控台读取失败: {exc}")
 
         # local_nodes.json
         local_nodes = self.load_local_nodes()

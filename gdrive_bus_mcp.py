@@ -117,7 +117,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "bus_standby",
         "description": (
-            "进入跨设备实时联调待命态（底层每 2 秒轮询 Google Drive changes.list 增量游标，0 大模型 Token 挂起）。"
+            "进入跨设备实时联调待命态（底层每 1 秒轮询 Google Drive changes.list 增量游标，0 大模型 Token 挂起）。"
             "新工单到达后 1~2 秒内自动返回消息、Git SHA 校验结果与已下载附件路径。"
             "注意：收到 reply_prohibited=true (RESOLVE) 时严禁再次调用 bus_send 回复！"
         ),
@@ -432,25 +432,28 @@ def _write_rpc(msg: Dict[str, Any]) -> None:
 
 def main() -> int:
     bus = CloudAgentBus()
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as exc:
-            print(f"[MCP JSON 解析错误] {exc}", file=sys.stderr)
-            _write_rpc({
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            })
-            continue
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception as exc:
+                print(f"[MCP JSON 解析错误] {exc}", file=sys.stderr)
+                _write_rpc({
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                })
+                continue
 
-        resp = handle_rpc_request(bus, req)
-        if resp is not None:
-            _write_rpc(resp)
-    return 0
+            resp = handle_rpc_request(bus, req)
+            if resp is not None:
+                _write_rpc(resp)
+        return 0
+    finally:
+        bus.close()
 
 
 if __name__ == "__main__":

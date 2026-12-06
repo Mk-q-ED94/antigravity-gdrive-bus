@@ -212,6 +212,14 @@ class CliHooksDaemonTestCase(unittest.TestCase):
             encoding="utf-8",
         )
         os.chmod(fake_cli, 0o755)
+        cli_target = fake_cli
+        if os.name == "nt":
+            fake_cli_cmd = self.root / "fake_cli.cmd"
+            fake_cli_cmd.write_text(
+                f'@echo off\r\n"{sys.executable}" "{fake_cli}" %*\r\n',
+                encoding="utf-8",
+            )
+            cli_target = fake_cli_cmd
 
         # 发 3 条消息到 mac-ui: 1) ASK_READONLY 正常唤醒, 2) ASK_READONLY 但被 HOLD 不唤醒, 3) TASK 不唤醒仅通知
         m_ro = self.bus.send_message(
@@ -240,7 +248,7 @@ class CliHooksDaemonTestCase(unittest.TestCase):
         daemon = WakeDaemon(
             self.bus,
             enable_cli_wake=True,
-            cli_bin=str(fake_cli),
+            cli_bin=str(cli_target),
             no_notify=True,
         )
         count = daemon.step()
